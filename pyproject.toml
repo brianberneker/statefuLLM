@@ -10,7 +10,7 @@ dependencies = [
     "fastapi>=0.167.0",
     "uvicorn>=0.56.0",
     "pydantic>=2.14.4,<3",
-    "numpy>=2.5.5",
+    "numpy>=2.4.6",
 ]
 
 [project.optional-dependencies]
