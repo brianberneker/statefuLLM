@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>statefuLLM testbench</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui;background:#10131a;color:#e4e9f2}body{margin:0}header{padding:1rem 2rem;border-bottom:1px solid #303849}h1{font-size:1.2rem;margin:0}main{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(280px,1fr);gap:1rem;padding:1rem}section{background:#1b202b;border:1px solid #303849;border-radius:10px;padding:1rem;min-width:0}h2{font-size:1rem}label{display:block;margin:.7rem 0}textarea,input,select,button{box-sizing:border-box;font:inherit;color:inherit;background:#111720;border:1px solid #465267;border-radius:5px;padding:.5rem}textarea{width:100%;resize:vertical}button{cursor:pointer;background:#304866}button:hover{background:#42658e}.row{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}.row input[type=range]{flex:1;min-width:100px;padding:0}.row input:not([type=range]){min-width:0;flex:1}#messages{height:45vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere}.message{border-bottom:1px solid #303849;padding:.7rem 0}.message strong{display:block;color:#9ebdf4}.badge{display:inline-block;background:#303e53;border-radius:1rem;padding:.2rem .6rem;margin:.2rem;font-size:.8rem}#error{color:#ff9797;white-space:pre-wrap}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:.8rem}svg{width:100%;max-width:320px;height:220px}meter{width:100%}small{color:#a7b3c5}@media(max-width:750px){main{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header><h1>statefuLLM <small>steering testbench</small></h1></header>
+<main>
+<section>
+  <h2>Conversation</h2><div id="messages" aria-live="polite"></div>
+  <label for="prompt">Message</label><textarea id="prompt" rows="3"></textarea>
+  <div class="row"><button id="send">Send</button><button id="clear">Clear conversation</button><label>Temperature <input id="temperature" type="number" min="0" max="2" step=".1" value=".7"></label><label>Max tokens <input id="max-tokens" type="number" min="1" value="128"></label></div>
+  <p id="error" role="alert"></p>
+</section>
+<section>
+  <h2>Perspective state</h2><div id="badges"></div>
+  <label>Steering mode <select id="mode"><option value="norm_clamp">Norm clamp</option><option value="angular_2d">Angular 2D</option><option value="disabled">Disabled</option></select></label>
+  <label>Causal control <select id="control"><option value="steered">Steered</option><option value="unsteered">Unsteered</option><option value="random_null">Random null</option></select></label>
+  <div id="controls"></div><button id="reset">Reset state</button>
+  <h2>Synthesize axis</h2>
+  <label>Axis name <input id="axis-name"></label>
+  <label>Positive prompt <textarea id="positive" rows="2"></textarea></label>
+  <label>Negative prompt <textarea id="negative" rows="2"></textarea></label>
+  <label>Layer (optional) <input id="layer" type="number" min="0" step="1" placeholder="model target"></label>
+  <button id="synthesize">Synthesize</button> <span id="collinearity" class="badge">Collinearity: not tested</span>
+  <h2>Telemetry</h2><div id="flags"></div><svg id="radar" viewBox="0 0 320 220" aria-label="Readout and write radar"></svg><small>Blue: write · Orange: readout</small><pre id="telemetry">No telemetry yet.</pre>
+</section>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let messages = [], state = {}, sending = false;
+function error(e) { $("error").textContent = e instanceof Error ? e.message : String(e); }
+async function request(path, options) {
+  const response = await fetch(path, options);
+  if (!response.ok) { let detail; try { detail = (await response.json()).detail; } catch (_) {} throw new Error(typeof detail === "string" ? detail : `HTTP ${response.status}`); }
+  return response.json();
+}
+function json(method, value) { return {method, headers:{"Content-Type":"application/json"}, body:JSON.stringify(value)}; }
+function addMessage(role, text) {
+  const el = document.createElement("div"), title = document.createElement("strong"), body = document.createElement("div");
+  el.className = "message"; title.textContent = role; body.textContent = text; el.append(title, body); $("messages").append(el); return body;
+}
+function drawRadar(values, readouts) {
+  const svg=$("radar"), entries=Object.entries(values || {}); svg.replaceChildren(); if(entries.length<3) return;
+  const node=(name,attrs)=>{const el=document.createElementNS("http://www.w3.org/2000/svg",name); for(const [key,value] of Object.entries(attrs)) el.setAttribute(key,String(value)); svg.append(el); return el;};
+  entries.forEach(([name],i)=>{const a=-Math.PI/2+i*2*Math.PI/entries.length; node("line",{x1:160,y1:110,x2:160+76*Math.cos(a),y2:110+76*Math.sin(a),stroke:"#52627a"}); const text=node("text",{x:160+84*Math.cos(a)-12,y:110+84*Math.sin(a),fill:"#a7b3c5","font-size":11}); text.textContent=name;});
+  for(const [arr,color] of [[entries.map(x=>x[1]),"#75a7ef"],[readouts,"#ffb975"]]) {
+    const points=entries.map((_,i)=>{const a=-Math.PI/2+i*2*Math.PI/entries.length,d=76*Math.max(0,Math.min(1,((arr[i] || 0)+2)/4)); return `${160+d*Math.cos(a)},${110+d*Math.sin(a)}`;}).join(" ");
+    node("polygon",{points,fill:color+"33",stroke:color});
+  }
+}
+function renderState() {
+  const controls = $("controls"); controls.replaceChildren(); $("badges").replaceChildren();
+  const coefficients = state.coefficients || {}, last=(state.history || []).at(-1) || {}, readouts=last.mean_projections || [];
+  for (const [group, values] of [["Axis", coefficients]]) {
+    for (const [index, [name, value]] of Object.entries(values).entries()) {
+      if (typeof value !== "number") continue;
+      const label=document.createElement("label"), row=document.createElement("div"), slider=document.createElement("input"), output=document.createElement("output");
+      label.textContent=`${group}: ${name}`; row.className="row"; slider.type="range"; slider.min="-2"; slider.max="2"; slider.step=".01"; slider.value=String(value); output.textContent=String(value);
+      slider.addEventListener("input",()=>{output.textContent=slider.value;});
+      slider.addEventListener("change",async()=>{try {state=await request("/v1/state/steer",json("POST",{alpha_updates:{[name]:Number(slider.value)}})); renderState();} catch(e){error(e);}});
+      row.append(slider,output); const readout=document.createElement("meter"), write=document.createElement("meter"), caption=document.createElement("small"), writeCaption=document.createElement("small"); readout.min=write.min=-2; readout.max=write.max=2; readout.value=Math.max(-2,Math.min(2,readouts[index] || 0)); write.value=value; caption.textContent=`Readout: ${Number(readouts[index] || 0).toFixed(2)}`; writeCaption.textContent=`Write: ${Number(value).toFixed(2)}`; label.append(row,caption,readout,writeCaption,write); controls.append(label);
+      const badge=document.createElement("span"); badge.className="badge"; badge.textContent=`${name}: ${value.toFixed(2)}`; $("badges").append(badge);
+    }
+  }
+  if (state.mode) $("mode").value=state.mode;
+  $("flags").replaceChildren();
+  for(const flag of [`Cache dirty: ${!!state.kv_cache_dirty}`,`Repetition: ${!!last.repetition_detected}`,`Norm preserved: ${last.norm_preserved == null ? "unknown" : last.norm_preserved}`, ...(state.guardrail_flags || [])]) {const badge=document.createElement("span"); badge.className="badge"; badge.textContent=flag; $("flags").append(badge);}
+  drawRadar(coefficients,readouts);
+}
+async function refresh() { state=await request("/v1/state"); renderState(); }
+async function readSSE(response, onEvent) {
+  const reader=response.body.getReader(), decoder=new TextDecoder(); let buffer="", event="message", data=[];
+  function line(value) {
+    if (value === "") { if (data.length) onEvent(event,data.join("\n")); event="message"; data=[]; return; }
+    if (value.startsWith(":")) return;
+    const colon=value.indexOf(":"), field=colon < 0 ? value : value.slice(0,colon); let val=colon < 0 ? "" : value.slice(colon+1); if(val.startsWith(" ")) val=val.slice(1);
+    if(field==="event") event=val; else if(field==="data") data.push(val);
+  }
+  function consume(final) {
+    let pos=0;
+    for(let i=0;i<buffer.length;i++) if(buffer[i]==="\n" || buffer[i]==="\r") {
+      if(buffer[i]==="\r" && i===buffer.length-1 && !final) break;
+      line(buffer.slice(pos,i)); if(buffer[i]==="\r" && buffer[i+1]==="\n") i++; pos=i+1;
+    }
+    buffer=buffer.slice(pos);
+    if(final) { if(buffer) line(buffer); line(""); buffer=""; }
+  }
+  while(true) { const {value,done}=await reader.read(); buffer+=decoder.decode(value || new Uint8Array(),{stream:!done}); consume(done); if(done) break; }
+}
+$("send").addEventListener("click",async()=>{
+  if(sending) return; const text=$("prompt").value.trim(); if(!text) return;
+  error(""); sending=true; $("send").disabled=true; $("prompt").value=""; messages.push({role:"user",content:text}); addMessage("You",text); const output=addMessage("Assistant",""), turnTelemetry=document.createElement("small"); output.parentElement.append(turnTelemetry); let reply="";
+  const poll=setInterval(()=>refresh().catch(error),1000);
+  try {
+    const response=await fetch("/v1/chat/completions",json("POST",{messages,stream:true,temperature:Number($("temperature").value),max_tokens:Number($("max-tokens").value),control_mode:$("control").value,telemetry:true}));
+    if(!response.ok) {let detail; try {detail=(await response.json()).detail;} catch(_) {} throw new Error(typeof detail==="string"?detail:`HTTP ${response.status}`);}
+    await readSSE(response,(event,data)=>{if(data==="[DONE]") return; const obj=JSON.parse(data); if(event==="x_statefullm_telemetry"){ $("telemetry").textContent=JSON.stringify(obj,null,2); turnTelemetry.textContent=`Projections: ${(obj.mean_projections || []).map(x=>Number(x).toFixed(2)).join(", ") || "none"} · Repetition: ${obj.repetition_detected ? "yes" : "no"} · Flags: ${(obj.guardrail_flags || []).join(", ") || "none"} · Cache dirty: ${!!obj.kv_cache_dirty}`; refresh().catch(error); return; } if(obj.error) throw new Error(obj.error.message || "Generation failed"); const delta=obj.choices?.[0]?.delta?.content || ""; reply+=delta; output.textContent=reply; $("messages").scrollTop=$("messages").scrollHeight;});
+    messages.push({role:"assistant",content:reply});
+  } catch(e) {error(e);} finally {clearInterval(poll); sending=false; $("send").disabled=false;}
+});
+$("clear").addEventListener("click",()=>{messages=[]; $("messages").replaceChildren();});
+$("mode").addEventListener("change",async()=>{try{state=await request("/v1/state/steer",json("POST",{mode:$("mode").value})); renderState();}catch(e){error(e);}});
+$("reset").addEventListener("click",async()=>{try{state=await request("/v1/state/steer",json("POST",{reset_homeostasis:true})); renderState();}catch(e){error(e);}});
+$("synthesize").addEventListener("click",async()=>{try{const body={axis_name:$("axis-name").value,positive_prompt:$("positive").value,negative_prompt:$("negative").value}; if($("layer").value!=="") body.layer_idx=Number($("layer").value); state=await request("/v1/state/synthesize",json("POST",body)); $("collinearity").textContent="Collinearity: accepted"; renderState();}catch(e){$("collinearity").textContent=/collinear/i.test(String(e))?"Collinearity: rejected":"Collinearity: not measured"; error(e);}});
+refresh().catch(error);
+</script>
+</body>
+</html>
